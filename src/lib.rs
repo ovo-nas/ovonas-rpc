@@ -19,5 +19,8 @@ pub use client::{ClientError, HelperClient};
 pub use frame::{MAX_FRAME_BYTES, read_frame, write_frame};
 pub use pam::{PasswordVerifier, RejectingVerifier, VerifyError};
 pub use peer::ensure_peer;
-pub use server::{ServerConfig, ServerError, serve};
+pub use server::{
+    RejectEvent, RejectionHandler, ServerConfig, ServerError, serve,
+    serve_on_with_shutdown_observed, serve_with_shutdown_observed,
+};
 pub use ticket::{TicketError, TicketSigner};

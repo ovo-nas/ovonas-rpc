@@ -24,6 +24,21 @@ pub type BoxFuture = Pin<Box<dyn Future<Output = Response> + Send>>;
 /// 白名单分发器。由 Helper 提供，必须对每个方法返回确定性错误或结果。
 pub type Handler = Arc<dyn Fn(Request) -> BoxFuture + Send + Sync>;
 
+/// 解码阶段被拒绝的请求（未知方法 / 协议不匹配 / 帧不合法）。
+///
+/// 这些请求永远不会到达 [`Handler`]，因此需要单独的观察者来写审计。
+#[derive(Debug, Clone)]
+pub struct RejectEvent {
+    /// 能从报文里解析出 `id` 时带上；否则为 `None`。
+    pub request_id: Option<RequestId>,
+    /// 未知方法时的方法名。
+    pub method: Option<String>,
+    pub problem: Problem,
+}
+
+/// 拒绝事件观察者。由 Helper 注入审计写入；默认实现不做任何事。
+pub type RejectionHandler = Arc<dyn Fn(RejectEvent) + Send + Sync>;
+
 /// 服务端参数。
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -78,6 +93,22 @@ where
     F: Future<Output = Response> + Send + 'static,
     S: Future<Output = ()>,
 {
+    serve_with_shutdown_observed(config, handler, None, shutdown).await
+}
+
+/// 与 [`serve_with_shutdown`] 相同，但把解码阶段的拒绝交给 `rejection` 观察者
+/// （Helper 用它写审计）。`None` 表示只记 `tracing`。
+pub async fn serve_with_shutdown_observed<H, F, S>(
+    config: ServerConfig,
+    handler: H,
+    rejection: Option<RejectionHandler>,
+    shutdown: S,
+) -> Result<(), ServerError>
+where
+    H: Fn(Request) -> F + Send + Sync + 'static,
+    F: Future<Output = Response> + Send + 'static,
+    S: Future<Output = ()>,
+{
     prepare_socket_path(&config.socket_path).await?;
 
     let listener = UnixListener::bind(&config.socket_path)?;
@@ -90,7 +121,7 @@ where
         "helper RPC 服务已启动（自行绑定）"
     );
 
-    serve_on_with_shutdown(listener, config.allowed_uid, handler, shutdown).await
+    serve_on_with_shutdown_inner(listener, config.allowed_uid, handler, rejection, shutdown).await
 }
 
 /// 从 systemd 继承的 fd 中取出监听 socket。
@@ -141,6 +172,37 @@ where
     F: Future<Output = Response> + Send + 'static,
     S: Future<Output = ()>,
 {
+    serve_on_with_shutdown_inner(listener, allowed_uid, handler, None, shutdown).await
+}
+
+/// 与 [`serve_on_with_shutdown`] 相同，但注入拒绝事件观察者。
+pub async fn serve_on_with_shutdown_observed<H, F, S>(
+    listener: UnixListener,
+    allowed_uid: u32,
+    handler: H,
+    rejection: Option<RejectionHandler>,
+    shutdown: S,
+) -> Result<(), ServerError>
+where
+    H: Fn(Request) -> F + Send + Sync + 'static,
+    F: Future<Output = Response> + Send + 'static,
+    S: Future<Output = ()>,
+{
+    serve_on_with_shutdown_inner(listener, allowed_uid, handler, rejection, shutdown).await
+}
+
+async fn serve_on_with_shutdown_inner<H, F, S>(
+    listener: UnixListener,
+    allowed_uid: u32,
+    handler: H,
+    rejection: Option<RejectionHandler>,
+    shutdown: S,
+) -> Result<(), ServerError>
+where
+    H: Fn(Request) -> F + Send + Sync + 'static,
+    F: Future<Output = Response> + Send + 'static,
+    S: Future<Output = ()>,
+{
     tracing::info!(allowed_uid, "helper RPC 服务已启动");
 
     let handler: Handler =
@@ -165,8 +227,11 @@ where
                 };
 
                 let handler = handler.clone();
+                let rejection = rejection.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = handle_connection(stream, allowed_uid, handler).await {
+                    if let Err(error) =
+                        handle_connection(stream, allowed_uid, handler, rejection).await
+                    {
                         tracing::warn!(error = %error, "连接处理结束");
                     }
                 });
@@ -214,6 +279,7 @@ async fn handle_connection(
     mut stream: UnixStream,
     allowed_uid: u32,
     handler: Handler,
+    rejection: Option<RejectionHandler>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Err(problem) = ensure_peer(&stream, allowed_uid, "Helper").await {
         tracing::warn!(
@@ -245,8 +311,19 @@ async fn handle_connection(
                     }
                     other => other.to_problem(),
                 };
-                let response =
-                    Response::denied(request_id, problem.with_trace(request_id.to_string()));
+                let problem = problem.with_trace(request_id.to_string());
+                if let Some(rejection) = &rejection {
+                    let method = match &error {
+                        DecodeError::UnknownMethod { method } => Some(method.clone()),
+                        _ => None,
+                    };
+                    rejection(RejectEvent {
+                        request_id: Some(request_id),
+                        method,
+                        problem: problem.clone(),
+                    });
+                }
+                let response = Response::denied(request_id, problem);
                 send(&mut stream, &response).await?;
                 continue;
             }

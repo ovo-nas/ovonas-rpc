@@ -144,3 +144,75 @@ async fn shutdown_signal_stops_accept_loop() {
         .expect("join");
     assert!(result.is_ok());
 }
+
+#[tokio::test]
+async fn unknown_method_is_rejected_and_reported_to_observer() {
+    use ovonas_rpc::{RejectionHandler, read_frame, write_frame};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("observer.sock");
+    let uid = euid();
+
+    let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let observer: RejectionHandler = std::sync::Arc::new(move |event| {
+        let _ = tx.send(event);
+    });
+
+    let server = tokio::spawn(async move {
+        let _ = ovonas_rpc::server::serve_on_with_shutdown_observed(
+            listener,
+            uid,
+            |request: Request| async move {
+                Response::ok(
+                    request.id,
+                    RpcResult::Pong(ovonas_common::rpc::Pong {
+                        version: "test".to_owned(),
+                        uptime_secs: 0,
+                        echo: None,
+                    }),
+                )
+            },
+            Some(observer),
+            std::future::pending(),
+        )
+        .await;
+    });
+
+    let mut stream = tokio::net::UnixStream::connect(&socket)
+        .await
+        .expect("连接 socket");
+    let raw = serde_json::json!({
+        "protocol": ovonas_common::RPC_PROTOCOL_VERSION,
+        "id": ovonas_common::ids::RequestId::new(),
+        "method": "exec_shell",
+        "params": { "cmd": "rm -rf /" }
+    });
+    let payload = serde_json::to_vec(&raw).expect("序列化");
+    write_frame(&mut stream, &payload).await.expect("写帧");
+
+    let reply = read_frame(&mut stream).await.expect("读帧");
+    let response: Response = serde_json::from_slice(&reply).expect("解析响应");
+    match response.result {
+        RpcResult::Denied(problem) => {
+            assert_eq!(
+                problem.code,
+                ovonas_common::error::codes::RPC_UNKNOWN_METHOD
+            );
+        }
+        other => panic!("未知方法必须被拒绝，实际 {other:?}"),
+    }
+
+    let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("观察者应收到事件")
+        .expect("事件通道未关闭");
+    assert_eq!(event.method.as_deref(), Some("exec_shell"));
+    assert_eq!(
+        event.problem.code,
+        ovonas_common::error::codes::RPC_UNKNOWN_METHOD
+    );
+
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}

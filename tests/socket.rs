@@ -106,3 +106,41 @@ async fn peer_with_wrong_uid_is_disconnected() {
     server.abort();
     let _ = std::fs::remove_file(socket);
 }
+
+#[tokio::test]
+async fn shutdown_signal_stops_accept_loop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("shutdown.sock");
+    let uid = euid();
+
+    let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        ovonas_rpc::server::serve_on_with_shutdown(
+            listener,
+            uid,
+            |request: Request| async move {
+                Response::ok(
+                    request.id,
+                    RpcResult::Pong(ovonas_common::rpc::Pong {
+                        version: "test".to_owned(),
+                        uptime_secs: 0,
+                        echo: None,
+                    }),
+                )
+            },
+            async move {
+                let _ = stop_rx.await;
+            },
+        )
+        .await
+    });
+
+    stop_tx.send(()).expect("发送关闭信号");
+    let result = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("accept 循环应在关闭信号后退出")
+        .expect("join");
+    assert!(result.is_ok());
+}

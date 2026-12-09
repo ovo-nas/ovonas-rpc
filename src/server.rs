@@ -67,6 +67,32 @@ where
     serve_on(listener, config.allowed_uid, handler).await
 }
 
+/// 启动服务端并在 `shutdown` 完成时优雅退出（停止 accept，已在处理的连接自行结束）。
+pub async fn serve_with_shutdown<H, F, S>(
+    config: ServerConfig,
+    handler: H,
+    shutdown: S,
+) -> Result<(), ServerError>
+where
+    H: Fn(Request) -> F + Send + Sync + 'static,
+    F: Future<Output = Response> + Send + 'static,
+    S: Future<Output = ()>,
+{
+    prepare_socket_path(&config.socket_path).await?;
+
+    let listener = UnixListener::bind(&config.socket_path)?;
+    set_mode(&config.socket_path, config.socket_mode)?;
+
+    tracing::info!(
+        socket = %config.socket_path.display(),
+        allowed_uid = config.allowed_uid,
+        mode = format_args!("{:o}", config.socket_mode),
+        "helper RPC 服务已启动（自行绑定）"
+    );
+
+    serve_on_with_shutdown(listener, config.allowed_uid, handler, shutdown).await
+}
+
 /// 从 systemd 继承的 fd 中取出监听 socket。
 ///
 /// 返回 `None` 表示当前进程不是由 socket activation 启动的（开发模式），
@@ -97,26 +123,55 @@ where
     H: Fn(Request) -> F + Send + Sync + 'static,
     F: Future<Output = Response> + Send + 'static,
 {
+    serve_on_with_shutdown(listener, allowed_uid, handler, std::future::pending::<()>()).await
+}
+
+/// 在已绑定的 listener 上提供服务，并在 `shutdown` 完成时退出 accept 循环。
+///
+/// 不打断正在处理的请求：已经 spawn 的连接任务会自然结束；进程退出前
+/// systemd 的 `TimeoutStopSec` 给它们留出时间。
+pub async fn serve_on_with_shutdown<H, F, S>(
+    listener: UnixListener,
+    allowed_uid: u32,
+    handler: H,
+    shutdown: S,
+) -> Result<(), ServerError>
+where
+    H: Fn(Request) -> F + Send + Sync + 'static,
+    F: Future<Output = Response> + Send + 'static,
+    S: Future<Output = ()>,
+{
     tracing::info!(allowed_uid, "helper RPC 服务已启动");
 
     let handler: Handler =
         Arc::new(move |request: Request| Box::pin(handler(request)) as BoxFuture);
 
-    loop {
-        let (stream, _addr) = match listener.accept().await {
-            Ok(pair) => pair,
-            Err(error) => {
-                tracing::warn!(error = %error, "accept 失败");
-                continue;
-            }
-        };
+    tokio::pin!(shutdown);
 
-        let handler = handler.clone();
-        tokio::spawn(async move {
-            if let Err(error) = handle_connection(stream, allowed_uid, handler).await {
-                tracing::warn!(error = %error, "连接处理结束");
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut shutdown => {
+                tracing::info!("收到关闭信号，停止接受新连接");
+                return Ok(());
             }
-        });
+            accepted = listener.accept() => {
+                let (stream, _addr) = match accepted {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        tracing::warn!(error = %error, "accept 失败");
+                        continue;
+                    }
+                };
+
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = handle_connection(stream, allowed_uid, handler).await {
+                        tracing::warn!(error = %error, "连接处理结束");
+                    }
+                });
+            }
+        }
     }
 }
 

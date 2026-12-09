@@ -125,6 +125,12 @@ impl TicketSigner {
         operation_digest: impl Into<String>,
     ) -> TicketGrant {
         let now = Utc::now();
+
+        // 签发时顺手清理已过期的 nonce，防止已消费表随长期运行无限增长。
+        if let Ok(mut consumed) = self.consumed.lock() {
+            consumed.retain(|_, expires_at| *expires_at > now);
+        }
+
         let ticket = Ticket {
             op,
             target: target.into(),

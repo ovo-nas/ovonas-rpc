@@ -81,6 +81,14 @@ impl HelperClient {
             let response: Response = serde_json::from_slice(&frame)
                 .map_err(|error| ClientError::Protocol(error.to_string()))?;
 
+            if response.protocol != ovonas_common::RPC_PROTOCOL_VERSION {
+                return Err(ClientError::Protocol(format!(
+                    "响应协议版本不匹配：期望 {}，收到 {}",
+                    ovonas_common::RPC_PROTOCOL_VERSION,
+                    response.protocol
+                )));
+            }
+
             if response.id != request_id {
                 return Err(ClientError::Protocol(
                     "响应 ID 与请求 ID 不一致（可能串包）".to_owned(),

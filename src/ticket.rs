@@ -90,10 +90,31 @@ impl TicketSigner {
     }
 
     /// 从文件加载密钥；文件不存在时生成 32 字节随机密钥并以 0600 写入。
+    ///
+    /// 安全要求（2026-12-16）：拒绝符号链接/非普通文件、权限过宽的文件，
+    /// 并用 `O_NOFOLLOW` 打开，避免被同目录的低权限进程替换。
     pub fn load_or_create(path: impl AsRef<Path>, ttl: Duration) -> std::io::Result<Self> {
         let path = path.as_ref();
-        let key = match std::fs::read(path) {
-            Ok(key) => key,
+        let key = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                if !metadata.file_type().is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "ticket key 必须是普通文件（拒绝符号链接/目录）",
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    if metadata.mode() & 0o077 != 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "ticket key 权限必须为 0600/0640（不能允许其它用户读取）",
+                        ));
+                    }
+                }
+                read_key_file(path)?
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let key = random_key();
                 if let Some(parent) = path.parent() {
@@ -216,6 +237,29 @@ impl TicketSigner {
 
         Ok(ticket)
     }
+}
+
+fn read_key_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    // Linux O_NOFOLLOW；rpc crate 不引入 unsafe，也不依赖 libc。
+    const O_NOFOLLOW: i32 = 0o400000;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    let mut file = options.open(path)?;
+    let mut key = Vec::new();
+    file.read_to_end(&mut key)?;
+    if key.len() < 32 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "ticket key 长度不足 32 字节",
+        ));
+    }
+    Ok(key)
 }
 
 fn random_key() -> Vec<u8> {
@@ -349,6 +393,23 @@ mod tests {
             ),
             Err(TicketError::Expired)
         ));
+    }
+
+    #[test]
+    fn key_file_permissions_and_symlink_are_rejected() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ticket.key");
+        std::fs::write(&path, vec![1_u8; 32]).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert!(TicketSigner::load_or_create(&path, Duration::seconds(120)).is_err());
+
+        let target = dir.path().join("real.key");
+        std::fs::write(&target, vec![2_u8; 32]).expect("write");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let link = dir.path().join("link.key");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert!(TicketSigner::load_or_create(&link, Duration::seconds(120)).is_err());
     }
 
     #[test]

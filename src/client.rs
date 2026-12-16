@@ -54,8 +54,17 @@ impl HelperClient {
         &self.socket
     }
 
-    /// 发起一次调用。每次调用建立新连接，避免长连接上的状态残留。
+    /// 发起一次调用，使用客户端默认超时。
     pub async fn call(&self, request: &Request) -> Result<RpcResult, ClientError> {
+        self.call_with_timeout(request, self.timeout).await
+    }
+
+    /// 发起一次调用并覆盖本次超时（例如整盘写零需要数小时）。
+    pub async fn call_with_timeout(
+        &self,
+        request: &Request,
+        timeout: std::time::Duration,
+    ) -> Result<RpcResult, ClientError> {
         let request_id = request.id();
         let expected_peer = self.peer_uid;
 
@@ -98,7 +107,7 @@ impl HelperClient {
             response.into_result().map_err(ClientError::Denied)
         };
 
-        tokio::time::timeout(self.timeout, exchange)
+        tokio::time::timeout(timeout, exchange)
             .await
             .map_err(|_| ClientError::Timeout)?
     }

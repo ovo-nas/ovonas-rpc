@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use base64::Engine as _;
@@ -40,6 +40,8 @@ pub enum TicketError {
     TargetMismatch,
     #[error("令牌绑定的操作摘要不匹配")]
     DigestMismatch,
+    #[error("令牌消费状态持久化失败：{0}")]
+    Storage(String),
 }
 
 impl From<TicketError> for Problem {
@@ -52,6 +54,7 @@ impl From<TicketError> for Problem {
             TicketError::OperationMismatch
             | TicketError::TargetMismatch
             | TicketError::DigestMismatch => codes::RPC_TARGET_MISMATCH,
+            TicketError::Storage(_) => codes::INTERNAL,
         };
         Problem::new(code, value.to_string())
     }
@@ -63,6 +66,7 @@ pub struct TicketSigner {
     key: Vec<u8>,
     ttl: Duration,
     consumed: Mutex<HashMap<TicketId, DateTime<Utc>>>,
+    consumed_path: Option<PathBuf>,
 }
 
 impl TicketSigner {
@@ -86,6 +90,7 @@ impl TicketSigner {
             key,
             ttl,
             consumed: Mutex::new(HashMap::new()),
+            consumed_path: None,
         })
     }
 
@@ -135,7 +140,12 @@ impl TicketSigner {
             Err(error) => return Err(error),
         };
 
-        Self::new(key, ttl).map_err(std::io::Error::other)
+        let consumed_path = path.with_extension("consumed");
+        let consumed = load_consumed_state(&consumed_path, Utc::now())?;
+        let mut signer = Self::new(key, ttl).map_err(std::io::Error::other)?;
+        signer.consumed = Mutex::new(consumed);
+        signer.consumed_path = Some(consumed_path);
+        Ok(signer)
     }
 
     /// 签发令牌。
@@ -232,11 +242,132 @@ impl TicketSigner {
             if consumed.contains_key(&ticket.nonce) {
                 return Err(TicketError::Consumed);
             }
+            if let Some(path) = &self.consumed_path {
+                append_consumed(path, ticket.nonce, ticket.expires_at)
+                    .map_err(|error| TicketError::Storage(error.to_string()))?;
+            }
             consumed.insert(ticket.nonce, ticket.expires_at);
         }
 
         Ok(ticket)
     }
+}
+
+fn check_private_regular(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "票据消费状态必须是普通文件（拒绝符号链接/目录）",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if metadata.mode() & 0o077 != 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "票据消费状态权限必须为 0600",
+                    ));
+                }
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn load_consumed_state(
+    path: &Path,
+    now: DateTime<Utc>,
+) -> std::io::Result<HashMap<TicketId, DateTime<Utc>>> {
+    if !check_private_regular(path)? {
+        return Ok(HashMap::new());
+    }
+    const O_NOFOLLOW: i32 = 0o400000;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    let mut file = options.open(path)?;
+    let mut text = String::new();
+    use std::io::Read as _;
+    file.read_to_string(&mut text)?;
+    let mut consumed = HashMap::new();
+    let mut pruned = false;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(nonce_text) = parts.next() else {
+            continue;
+        };
+        let Some(expires_text) = parts.next() else {
+            continue;
+        };
+        let Ok(nonce) = nonce_text.parse::<TicketId>() else {
+            continue;
+        };
+        let Ok(expires_secs) = expires_text.parse::<i64>() else {
+            continue;
+        };
+        let Some(expires_at) = DateTime::<Utc>::from_timestamp(expires_secs, 0) else {
+            continue;
+        };
+        if expires_at > now {
+            consumed.insert(nonce, expires_at);
+        } else {
+            pruned = true;
+        }
+    }
+    if pruned {
+        rewrite_consumed_state(path, &consumed)?;
+    }
+    Ok(consumed)
+}
+
+fn rewrite_consumed_state(
+    path: &Path,
+    consumed: &HashMap<TicketId, DateTime<Utc>>,
+) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let temp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    for (nonce, expires_at) in consumed {
+        writeln!(file, "{nonce} {}", expires_at.timestamp())?;
+    }
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })?;
+    let _ = parent;
+    Ok(())
+}
+
+fn append_consumed(path: &Path, nonce: TicketId, expires_at: DateTime<Utc>) -> std::io::Result<()> {
+    let _ = check_private_regular(path)?;
+    const O_NOFOLLOW: i32 = 0o400000;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(O_NOFOLLOW);
+    }
+    let mut file = options.open(path)?;
+    writeln!(file, "{nonce} {}", expires_at.timestamp())?;
+    file.sync_data()
 }
 
 fn read_key_file(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -290,6 +421,43 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         bytes.push(u8::try_from(high * 16 + low).ok()?);
     }
     Some(bytes)
+}
+
+#[cfg(test)]
+mod consumed_tests {
+    use super::*;
+
+    #[test]
+    fn consumed_nonce_survives_signer_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("ticket.key");
+        let ttl = Duration::seconds(120);
+        let signer = TicketSigner::load_or_create(&key_path, ttl).expect("signer");
+        let grant = signer.issue(OperationKind::DiskWipe, "/dev/disk/by-id/ata-x", "digest");
+        let now = Utc::now();
+        signer
+            .verify_and_consume(
+                &grant.token,
+                OperationKind::DiskWipe,
+                "/dev/disk/by-id/ata-x",
+                "digest",
+                now,
+            )
+            .expect("首次消费成功");
+        drop(signer);
+
+        let reloaded = TicketSigner::load_or_create(&key_path, ttl).expect("reload");
+        assert!(matches!(
+            reloaded.verify_and_consume(
+                &grant.token,
+                OperationKind::DiskWipe,
+                "/dev/disk/by-id/ata-x",
+                "digest",
+                now,
+            ),
+            Err(TicketError::Consumed)
+        ));
+    }
 }
 
 #[cfg(test)]
